@@ -31,6 +31,8 @@ from sensor_driver import TB200BSensor
 from adam_driver import adam_manager
 from smartgas_ui import SmartGasPanel, SmartGasLiveCard
 from smartgas_integration import SmartGasController
+from mfc_ui import MfcDashboardBar, MfcLiveCard, MfcSettingsTab, MFC_COLORS
+from mfc_integration import MfcController
 
 class SensorConfigPanel(QGroupBox):
     def __init__(self, sensor_id, parent=None):
@@ -254,6 +256,7 @@ class PlotCanvas(FigureCanvas):
         self.ax_temp = None
         self.ax_hum = None
         self.ax_press = None
+        self.ax_flow = None
         
         super().__init__(self.fig)
         self.setParent(parent)
@@ -292,6 +295,7 @@ class MainWindow(QMainWindow):
             'temp': None,
             'hum': None,
             'press': None,
+            'flow': None,
         }
         self._current_layout_key = None  # tracks when plot structure needs rebuild
         self._lines = {}  # stores Line2D objects keyed by (role, sensor_id)
@@ -332,14 +336,18 @@ class MainWindow(QMainWindow):
         
         self.build_main_tab()
         self.build_settings_tab()
+        self.mfc_tab = MfcSettingsTab()
+        self.tabs.addTab(self.mfc_tab, "MFC Settings")
 
         # Optional SmartGas ANAREX analyzer (hidden/inert until enabled in the Settings tab)
         self._loading_settings = False
         self._cleaned_up = False
         self._sg_alarm = None
+        self._mfc_alarm = None
         self._sg_excluded_cache = frozenset()
         self.sg = SmartGasController(self, self.sg_panel, self.chk_activate_sg,
                                      self.lbl_status_sg, self.sg_card)
+        self.mfc = MfcController(self, self.mfc_tab, self.mfc_bar, self.mfc_card)
 
         self.load_settings()
         
@@ -470,6 +478,10 @@ class MainWindow(QMainWindow):
         top_layout.addWidget(self.chk_save)
         
         layout.addLayout(top_layout)
+
+        # Optional Sensirion MFC flow & run bar (hidden until enabled in MFC Settings)
+        self.mfc_bar = MfcDashboardBar()
+        layout.addWidget(self.mfc_bar)
         
 
         
@@ -547,11 +559,20 @@ class MainWindow(QMainWindow):
         axis_grid.addWidget(self.txt_press_y_min, 6, 1)
         axis_grid.addWidget(self.txt_press_y_max, 6, 2)
 
+        self.txt_flow_y_min = QLineEdit()
+        self.txt_flow_y_max = QLineEdit()
+        self.txt_flow_y_min.setFixedWidth(76)
+        self.txt_flow_y_max.setFixedWidth(76)
+        axis_grid.addWidget(QLabel("Flow (slpm):"), 7, 0)
+        axis_grid.addWidget(self.txt_flow_y_min, 7, 1)
+        axis_grid.addWidget(self.txt_flow_y_max, 7, 2)
+
         all_axis_edits = [
             self.txt_time_window,
             self.txt_temp_y_min, self.txt_temp_y_max,
             self.txt_hum_y_min, self.txt_hum_y_max,
             self.txt_press_y_min, self.txt_press_y_max,
+            self.txt_flow_y_min, self.txt_flow_y_max,
         ]
         for sensor_id in range(1, 4):
             all_axis_edits.extend((
@@ -662,6 +683,9 @@ class MainWindow(QMainWindow):
 
         self.sg_card = SmartGasLiveCard()
         sidebar_layout.addWidget(self.sg_card)
+
+        self.mfc_card = MfcLiveCard()
+        sidebar_layout.addWidget(self.mfc_card)
 
         sidebar_layout.addStretch()
         body_layout.addLayout(sidebar_layout, stretch=1)
@@ -886,6 +910,9 @@ class MainWindow(QMainWindow):
                 self.manual_axis_limits['press'] = self._load_axis_pair(
                     ax_lim.get('press'), self.txt_press_y_min, self.txt_press_y_max
                 )
+                self.manual_axis_limits['flow'] = self._load_axis_pair(
+                    ax_lim.get('flow'), self.txt_flow_y_min, self.txt_flow_y_max
+                )
                 
             for i in range(1, 4):
                 s_key = str(i)
@@ -957,6 +984,8 @@ class MainWindow(QMainWindow):
 
             if 'smartgas' in data:
                 self.sg_panel.apply_settings(data['smartgas'])
+            if 'mfc' in data:
+                self.mfc_tab.apply_settings(data['mfc'])
         except Exception as e:
             print(f"Failed to load settings: {e}")
         finally:
@@ -979,6 +1008,7 @@ class MainWindow(QMainWindow):
                 'temp': list(self.manual_axis_limits['temp']) if self.manual_axis_limits.get('temp') is not None else None,
                 'hum': list(self.manual_axis_limits['hum']) if self.manual_axis_limits.get('hum') is not None else None,
                 'press': list(self.manual_axis_limits['press']) if self.manual_axis_limits.get('press') is not None else None,
+                'flow': list(self.manual_axis_limits['flow']) if self.manual_axis_limits.get('flow') is not None else None,
             },
         }
         for i in range(1, 4):
@@ -1023,6 +1053,7 @@ class MainWindow(QMainWindow):
                 }
 
         data['smartgas'] = self.sg_panel.settings_dict()
+        data['mfc'] = self.mfc_tab.settings_dict()
 
         try:
             with open(self.settings_file, 'w') as f:
@@ -1062,6 +1093,7 @@ class MainWindow(QMainWindow):
                 any(self.chk_activate[sensor_id].isChecked() for sensor_id in range(1, 4))
                 or any(self.chk_activate_press[p].isChecked() for p in (1, 2) if p in self.chk_activate_press)
                 or self.sg.active
+                or self.mfc.any_active
             )
             if no_sensor_active:
                 QMessageBox.information(
@@ -1081,6 +1113,7 @@ class MainWindow(QMainWindow):
             # Open/create the file before clearing the plot history. Any file/path
             # problem is caught below and shown as a message instead of closing Qt.
             self.logger.set_sg_enabled(self.sg.enabled)   # SG_ columns only if the analyzer is enabled
+            self.logger.set_mfc_enabled(self.mfc.enabled)
             self.logger.set_filename(fname)
             self.logger.start_session()
 
@@ -1092,6 +1125,7 @@ class MainWindow(QMainWindow):
             for p in (1, 2):
                 self.historical_pressure[p].clear()
             self.sg.clear_history()
+            self.mfc.clear_history()
 
             self.save_start_time = self.logger.start_time
             self.plot_start_time = datetime.now()
@@ -1177,6 +1211,7 @@ class MainWindow(QMainWindow):
                 p_cfg.cmb_port.blockSignals(False)
 
         self.sg_panel.set_ports(list(self.available_ports.keys()))
+        self.mfc_tab.set_ports(list(self.available_ports.keys()))
         self._refresh_sg_exclusions()
 
     def _on_pressure_port_changed(self, pressure_id, port_text):
@@ -1207,6 +1242,15 @@ class MainWindow(QMainWindow):
             for p, panel in self.pressure_configs.items():
                 if self.chk_activate_press[p].isChecked():
                     excluded.add(panel.cmb_port.currentText())
+            if getattr(self, 'mfc', None):
+                for m_idx in (1, 2):
+                    if self.mfc.active.get(m_idx):
+                        info = self.mfc.latest.get(m_idx) or {}
+                        if info.get('port'):
+                            excluded.add(info['port'])
+                        ident = self.mfc_tab.panels[m_idx].identity or {}
+                        if ident.get('port'):
+                            excluded.add(ident['port'])
         except Exception as exc:
             print(f"SmartGas exclusion refresh failed: {exc}")
         self._sg_excluded_cache = frozenset(p for p in excluded if p and p != "None")
@@ -1436,7 +1480,8 @@ class MainWindow(QMainWindow):
             p1 = self.latest_pressure.get(1)
             p2 = self.latest_pressure.get(2)
             sg = self.sg.log_snapshot() if self.sg.enabled else None
-            self.logger.log(s1, s2, s3, p1_data=p1, p2_data=p2, sg_data=sg)
+            mfc = self.mfc.log_snapshot() if self.mfc.enabled else None
+            self.logger.log(s1, s2, s3, p1_data=p1, p2_data=p2, sg_data=sg, mfc_data=mfc)
         except Exception as exc:
             # PyQt can terminate on an uncaught exception inside a timer slot.
             # Stop recording safely and keep the main window running.
@@ -1487,9 +1532,10 @@ class MainWindow(QMainWindow):
                 self.historical_data[i]['temp'].append(data.get('temperature_c', np.nan))
                 self.historical_data[i]['hum'].append(data.get('humidity_rh', np.nan))
 
-        # SmartGas analyzer: extend its histories in step with self.times, refresh its card
+        # SmartGas analyzer & Sensirion MFCs: extend histories in step with self.times
         self._refresh_sg_exclusions()
         self.sg.tick(self._flash_toggle)
+        self.mfc.tick()
                 
         # Update Membrapor calibration displays
         for i in range(1, 4):
@@ -1573,6 +1619,14 @@ class MainWindow(QMainWindow):
             if sg_audio:
                 any_audio = True
 
+        # Sensirion MFCs: link-lost / flow-deviation
+        self._mfc_alarm = self.mfc.alarm() if self.mfc.enabled else None
+        if self._mfc_alarm:
+            _level, mfc_text, mfc_audio = self._mfc_alarm
+            active_alarms.append(mfc_text)
+            if mfc_audio:
+                any_audio = True
+
         if active_alarms:
             self.alarm_banner.setText(" | ".join(active_alarms))
             self._apply_banner_style()
@@ -1597,7 +1651,9 @@ class MainWindow(QMainWindow):
         )
         sg_alarm = getattr(self, '_sg_alarm', None)
         sg_level = sg_alarm[0] if sg_alarm else None
-        if has_pressure_alarm or sg_level == 'error':
+        mfc_alarm = getattr(self, '_mfc_alarm', None)
+        mfc_level = mfc_alarm[0] if mfc_alarm else None
+        if has_pressure_alarm or sg_level == 'error' or mfc_level == 'error':
             if self._flash_toggle:
                 self.alarm_banner.setStyleSheet(
                     "font-size: 13px; font-weight: bold; border: 2px solid #b30000; "
@@ -1608,7 +1664,7 @@ class MainWindow(QMainWindow):
                     "font-size: 13px; font-weight: bold; border: 2px solid #800000; "
                     "border-radius: 4px; padding: 6px; background-color: #cc0000; color: #ffff00;"
                 )
-        elif sg_level == 'warn':
+        elif sg_level == 'warn' or mfc_level == 'warn':
             if self._flash_toggle:
                 self.alarm_banner.setStyleSheet(
                     "font-size: 13px; font-weight: bold; border: 2px solid #b36b00; "
@@ -1665,8 +1721,9 @@ class MainWindow(QMainWindow):
         temp_checked = tuple(self.sensor_configs[i].chk_plot_temp.isChecked() for i in range(1, 4))
         hum_checked = tuple(self.sensor_configs[i].chk_plot_hum.isChecked() for i in range(1, 4))
         press_checked = tuple(self.pressure_configs[p].chk_plot_press.isChecked() for p in (1, 2) if p in self.pressure_configs)
+        flow_checked = self.mfc.plot_enabled()
         has_elapsed = self.save_start_time is not None
-        return (mode, gas_checked, temp_checked, hum_checked, press_checked, has_elapsed)
+        return (mode, gas_checked, temp_checked, hum_checked, press_checked, flow_checked, has_elapsed)
 
     def _force_layout_rebuild(self):
         """Invalidate layout and rebuild immediately."""
@@ -1752,6 +1809,9 @@ class MainWindow(QMainWindow):
             press_limits = self._parse_axis_range(
                 self.txt_press_y_min, self.txt_press_y_max, "Pressure axis"
             )
+            flow_limits = self._parse_axis_range(
+                self.txt_flow_y_min, self.txt_flow_y_max, "Flow axis"
+            )
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid Axis Limits", str(exc))
             return
@@ -1762,6 +1822,7 @@ class MainWindow(QMainWindow):
             'temp': temp_limits,
             'hum': hum_limits,
             'press': press_limits,
+            'flow': flow_limits,
         }
 
         has_manual_y = (
@@ -1769,6 +1830,7 @@ class MainWindow(QMainWindow):
             or temp_limits is not None
             or hum_limits is not None
             or press_limits is not None
+            or flow_limits is not None
         )
         if has_manual_y:
             self.chk_auto_y.blockSignals(True)
@@ -1813,6 +1875,7 @@ class MainWindow(QMainWindow):
             'temp': None,
             'hum': None,
             'press': None,
+            'flow': None,
         }
 
         edits = [
@@ -1820,6 +1883,7 @@ class MainWindow(QMainWindow):
             self.txt_temp_y_min, self.txt_temp_y_max,
             self.txt_hum_y_min, self.txt_hum_y_max,
             self.txt_press_y_min, self.txt_press_y_max,
+            self.txt_flow_y_min, self.txt_flow_y_max,
         ]
         for sensor_id in range(1, 4):
             edits.extend((
@@ -1878,6 +1942,9 @@ class MainWindow(QMainWindow):
             if self.canvas.ax_press:
                 self.canvas.ax_press.relim()
                 self.canvas.ax_press.autoscale_view(scalex=False, scaley=True)
+            if self.canvas.ax_flow:
+                self.canvas.ax_flow.relim()
+                self.canvas.ax_flow.autoscale_view(scalex=False, scaley=True)
             self.canvas.draw()
 
     def reset_plot_view(self):
@@ -1890,6 +1957,8 @@ class MainWindow(QMainWindow):
             all_axes.append(self.canvas.ax_hum)
         if self.canvas.ax_press:
             all_axes.append(self.canvas.ax_press)
+        if self.canvas.ax_flow:
+            all_axes.append(self.canvas.ax_flow)
 
         for axis in all_axes:
             axis.relim()
@@ -1913,6 +1982,7 @@ class MainWindow(QMainWindow):
         for p in (1, 2):
             self.historical_pressure[p].clear()
         self.sg.clear_history()
+        self.mfc.clear_history()
         self.plot_start_time = datetime.now()
         self.clear_axis_limits(redraw=False)
         self._force_layout_rebuild()
@@ -1924,6 +1994,7 @@ class MainWindow(QMainWindow):
         self.canvas.ax_temp = None
         self.canvas.ax_hum = None
         self.canvas.ax_press = None
+        self.canvas.ax_flow = None
         self._lines = {}
         self.cursor = None
 
@@ -1934,8 +2005,9 @@ class MainWindow(QMainWindow):
         any_temp = any(cfg.chk_plot_temp.isChecked() for cfg in self.sensor_configs.values())
         any_hum = any(cfg.chk_plot_hum.isChecked() for cfg in self.sensor_configs.values())
         any_press = any(cfg.chk_plot_press.isChecked() for cfg in self.pressure_configs.values())
+        any_flow = self.mfc.plot_enabled()
 
-        if not any_gas and not any_temp and not any_hum and not any_press:
+        if not any_gas and not any_temp and not any_hum and not any_press and not any_flow:
             self.canvas.draw()
             return
 
@@ -1954,6 +2026,7 @@ class MainWindow(QMainWindow):
         if any_temp: bottom_items.append('temp')
         if any_hum: bottom_items.append('hum')
         if any_press: bottom_items.append('press')
+        if any_flow: bottom_items.append('flow')
 
         bottom_row = 1 if bottom_items else 0
         total_rows = num_gas_rows + bottom_row
@@ -1989,6 +2062,10 @@ class MainWindow(QMainWindow):
                     ax_p = self.canvas.fig.add_subplot(gs[current_row, c_idx], sharex=shared_x)
                     if shared_x is None: shared_x = ax_p
                     self.canvas.ax_press = ax_p
+                elif item == 'flow':
+                    ax_f = self.canvas.fig.add_subplot(gs[current_row, c_idx], sharex=shared_x)
+                    if shared_x is None: shared_x = ax_f
+                    self.canvas.ax_flow = ax_f
             current_row += 1
 
         # Setup secondary elapsed-time axis
@@ -2063,6 +2140,18 @@ class MainWindow(QMainWindow):
                             pass
             self.canvas.ax_press.legend(loc='upper left', fontsize='small')
 
+        if self.canvas.ax_flow:
+            self.canvas.ax_flow.set_ylabel('Flow (slpm)')
+            self.canvas.ax_flow.grid(True, linestyle='--', alpha=0.7)
+            for idx in (1, 2):
+                if self.mfc.active.get(idx):
+                    gas_lbl = self.mfc.gas_name.get(idx) or f"MFC{idx}"
+                    line, = self.canvas.ax_flow.plot(
+                        [], [], label=f'MFC{idx} ({gas_lbl})', color=MFC_COLORS[idx]
+                    )
+                    self._lines[('flow', idx)] = line
+            self.canvas.ax_flow.legend(loc='upper left', fontsize='small')
+
         # Format X-Axis Time and Hide Upper Ticks
         for i, (ax, _) in enumerate(self.canvas.ax_gas_list):
             if bottom_items or i < len(self.canvas.ax_gas_list) - 1:
@@ -2076,6 +2165,8 @@ class MainWindow(QMainWindow):
             self.canvas.ax_hum.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M:%S'))
         if self.canvas.ax_press:
             self.canvas.ax_press.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M:%S'))
+        if self.canvas.ax_flow:
+            self.canvas.ax_flow.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M:%S'))
 
         self.canvas.fig.autofmt_xdate(rotation=45)
         self.canvas.fig.tight_layout()
@@ -2085,6 +2176,7 @@ class MainWindow(QMainWindow):
         if self.canvas.ax_temp: all_axes.append(self.canvas.ax_temp)
         if self.canvas.ax_hum: all_axes.append(self.canvas.ax_hum)
         if self.canvas.ax_press: all_axes.append(self.canvas.ax_press)
+        if self.canvas.ax_flow: all_axes.append(self.canvas.ax_flow)
 
         if all_axes:
             self.cursor = MultiCursor(self.canvas.fig.canvas, all_axes, color='gray', lw=1, horizOn=True, vertOn=True)
@@ -2176,6 +2268,22 @@ class MainWindow(QMainWindow):
             elif self.auto_y_scale:
                 self.canvas.ax_press.autoscale_view(scalex=False, scaley=True)
 
+        # Flow plot (Sensirion MFCs)
+        if self.canvas.ax_flow:
+            for idx in (1, 2):
+                key = ('flow', idx)
+                if key in self._lines:
+                    self._lines[key].set_data(
+                        times_list, list(self.mfc.historical_flow[idx])
+                    )
+            self.canvas.ax_flow.relim()
+            self._set_following_x_limit(self.canvas.ax_flow, times_list)
+            flow_limits = self.manual_axis_limits.get('flow')
+            if flow_limits is not None:
+                self.canvas.ax_flow.set_ylim(*flow_limits)
+            elif self.auto_y_scale:
+                self.canvas.ax_flow.autoscale_view(scalex=False, scaley=True)
+
         self.canvas.draw()
 
     def update_plot(self):
@@ -2197,6 +2305,10 @@ class MainWindow(QMainWindow):
             pass
         try:
             self.sg.shutdown()
+        except Exception:
+            pass
+        try:
+            self.mfc.shutdown()
         except Exception:
             pass
         for i in range(1, 4):

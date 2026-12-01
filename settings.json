@@ -12,7 +12,8 @@
         },
         "temp": null,
         "hum": null,
-        "press": null
+        "press": null,
+        "flow": null
     },
     "1": {
         "serial_number": "A5069RR4A",
@@ -81,5 +82,88 @@
         "plot": true,
         "audio_enabled": true,
         "identity": {}
+    },
+    "mfc": {
+        "enabled": true,
+        "plot_flow": true,
+        "deviation_alarm": true,
+        "audio_enabled": true,
+        "1": {
+            "port": "Auto",
+            "baudrate": 115200,
+            "serial_number": "25390137",
+            "calibration_index": 6,
+            "calibrations": [
+                {
+                    "index": 0,
+                    "gas": "N2",
+                    "fullscale": 0.5,
+                    "unit": "slm"
+                },
+                {
+                    "index": 1,
+                    "gas": "O2",
+                    "fullscale": 0.5,
+                    "unit": "slm"
+                },
+                {
+                    "index": 2,
+                    "gas": "H2",
+                    "fullscale": 2.0,
+                    "unit": "slm"
+                },
+                {
+                    "index": 3,
+                    "gas": "He",
+                    "fullscale": 2.0,
+                    "unit": "slm"
+                },
+                {
+                    "index": 4,
+                    "gas": "CH4",
+                    "fullscale": 0.5,
+                    "unit": "slm"
+                },
+                {
+                    "index": 5,
+                    "gas": "N2O",
+                    "fullscale": 0.20000000298023224,
+                    "unit": "slm"
+                },
+                {
+                    "index": 6,
+                    "gas": "Ar",
+                    "fullscale": 0.20000000298023224,
+                    "unit": "slm"
+                },
+                {
+                    "index": 7,
+                    "gas": "CO2",
+                    "fullscale": 0.20000000298023224,
+                    "unit": "slm"
+                }
+            ],
+            "identity": {
+                "port": "COM12",
+                "vid": 1027,
+                "pid": 24577,
+                "usb_serial": "AV0LHK3JA"
+            },
+            "program": [
+                {
+                    "duration_min": 2.0,
+                    "flow_slpm": 0.1
+                }
+            ]
+        },
+        "2": {
+            "port": "Auto",
+            "baudrate": 115200,
+            "serial_number": "",
+            "calibration_index": null,
+            "calibrations": [],
+            "identity": {},
+            "program": []
+        }
     }
 }

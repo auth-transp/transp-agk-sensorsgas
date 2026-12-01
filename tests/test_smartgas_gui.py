@@ -50,7 +50,8 @@ def telegram(status=0, co2_pct=0.0602, co_ppm=25.98, sig2=True):
 
 @pytest.fixture
 def window(tmp_path, monkeypatch):
-    shutil.copy(os.path.join(REPO, "settings.json"), tmp_path / "settings.json")
+    from test_mfc_gui import BASE_SETTINGS
+    (tmp_path / "settings.json").write_text(json.dumps(BASE_SETTINGS), encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     for name in ("information", "warning", "critical", "question"):
         monkeypatch.setattr(QMessageBox, name, staticmethod(lambda *a, **k: QMessageBox.StandardButton.Ok))

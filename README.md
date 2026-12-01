@@ -60,6 +60,7 @@ graph TD
 *   [adam_driver_modbus.py](file:///e:/github/transp-agk-sensorsgas/adam_driver_modbus.py): Alternative Modbus RTU protocol driver (`AdamModuleModbus` / `AdamManagerModbus`) for ADAM-4017+ and ADAM-4019+ ADC modules.
 *   [data_logger.py](file:///e:/github/transp-agk-sensorsgas/data_logger.py): Thread-safe file writer formatting and appending recorded readings to a CSV sheet (adds `SG_` columns when the optional SmartGas analyzer is enabled).
 *   `smartgas_protocol.py` / `smartgas_thread.py` / `smartgas_ui.py` / `smartgas_integration.py`: Optional SmartGas ANAREX analyzer support — see [DOC_SMARTGAS.md](DOC_SMARTGAS.md).
+*   `mfc_driver.py` / `mfc_ui.py` / `mfc_integration.py`: Optional dual Sensirion SFC5500 MFC support — see [DOC_MFC.md](DOC_MFC.md).
 *   [runtime_user_data_fixed.py](file:///e:/github/transp-agk-sensorsgas/runtime_user_data_fixed.py): Runtime initialization hook managing per-user settings and log redirection (`GasSensorMonitor.log`) in standalone `.exe` builds.
 *   [adam_debug.py](file:///e:/github/transp-agk-sensorsgas/adam_debug.py): Interactive ASCII protocol terminal debugger for ADAM-4017+/4019+ — scan ports, read channels, run calibrated live loop, send raw commands.
 *   [adam_debug_modbus.py](file:///e:/github/transp-agk-sensorsgas/adam_debug_modbus.py): Interactive Modbus RTU terminal debugger for ADAM-4017+/4019+ — same interface as `adam_debug.py` but over Modbus, raw integer register values.
@@ -79,6 +80,7 @@ To understand communication protocols, user interface operations, and hardware s
 *   📘 **[Analog Sensors & ADAM-4017+ / ADAM-4019+ Integration](DOC_ANALOG_ADAM.md)**: Covers analog 4-20mA ADC parsing, ADAM-4017+ vs ADAM-4019+ hardware specs, ASCII vs Modbus protocols, the singleton `AdamManager` architecture, and calibration formulas.
 *   📘 **[TB200B UART Communication Protocol Reference](UART.md)**: Full register, hex command, and byte-frame reference specs for command strings (mode switching, reading, query codes, and checksum logic).
 *   📘 **[SmartGas ANAREX Analyzer (optional)](DOC_SMARTGAS.md)**: RS232 telegram protocol (SIG1/SIG2), auto-reconnecting serial link, warm-up/error alarm, per-gas plot grouping and the `SG_` CSV columns.
+*   📘 **[Sensirion SFC5500 MFCs (optional)](DOC_MFC.md)**: Dual USB-SHDLC control, calibration & serial binding, timed flow programs, shared `Flow (slpm)` plot, deviation alarm, and `MFC` CSV columns.
 
 ---
 
