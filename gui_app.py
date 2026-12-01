@@ -29,6 +29,8 @@ from sensor_thread import SensorThread
 from data_logger import DataLogger
 from sensor_driver import TB200BSensor
 from adam_driver import adam_manager
+from smartgas_ui import SmartGasPanel, SmartGasLiveCard
+from smartgas_integration import SmartGasController
 
 class SensorConfigPanel(QGroupBox):
     def __init__(self, sensor_id, parent=None):
@@ -263,7 +265,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Multi-Sensor Data Collection")
         self.resize(1000, 800)
         
-        self.settings_file = "settings.json"
+        self.settings_file = os.path.abspath("settings.json")
         self.logger = DataLogger(None)
         self.is_saving = False
         self.save_start_time = None
@@ -304,6 +306,7 @@ class MainWindow(QMainWindow):
         
         # Pressure sensors (P1 & P2 via ADAM)
         self.pressure_configs = {}
+        self.saved_pressure_ports = {1: "", 2: ""}
         self.latest_pressure = {1: None, 2: None}
         self.historical_pressure = {1: deque(), 2: deque()}
         self.pressure_adam_callbacks = {1: None, 2: None}
@@ -329,25 +332,58 @@ class MainWindow(QMainWindow):
         
         self.build_main_tab()
         self.build_settings_tab()
-        
+
+        # Optional SmartGas ANAREX analyzer (hidden/inert until enabled in the Settings tab)
+        self._loading_settings = False
+        self._cleaned_up = False
+        self._sg_alarm = None
+        self._sg_excluded_cache = frozenset()
+        self.sg = SmartGasController(self, self.sg_panel, self.chk_activate_sg,
+                                     self.lbl_status_sg, self.sg_card)
+
         self.load_settings()
         
         self._update_axis_gas_labels()
         self.refresh_all_ports()
-        
+
+        # Persist global, sensor, and pressure settings immediately on change so a crash never loses edits
+        self.txt_filename.editingFinished.connect(self.save_settings)
+        self.cmb_log_freq.currentTextChanged.connect(lambda _: self.save_settings())
+        self.cmb_plot_mode.currentTextChanged.connect(lambda _: self.save_settings())
+        self.chk_auto_y.toggled.connect(lambda _: self.save_settings())
+
         for i in range(1, 4):
-            self.sensor_configs[i].cmb_port.currentTextChanged.connect(
+            cfg = self.sensor_configs[i]
+            cfg.cmb_port.currentTextChanged.connect(
                 lambda text, idx=i: self.on_port_changed(idx)
             )
+            cfg.cmb_brand.currentTextChanged.connect(lambda _: self.save_settings())
+            cfg.cmb_adam_model.currentTextChanged.connect(lambda _: self.save_settings())
+            cfg.cmb_adam_ch.currentTextChanged.connect(lambda _: self.save_settings())
+            cfg.txt_base_val.editingFinished.connect(self.save_settings)
+            cfg.txt_max_val.editingFinished.connect(self.save_settings)
+            cfg.txt_max_gas.editingFinished.connect(self.save_settings)
             # Replot if checkboxes change (needs layout rebuild)
-            self.sensor_configs[i].chk_plot_gas.toggled.connect(lambda _: self._force_layout_rebuild())
-            self.sensor_configs[i].chk_plot_temp.toggled.connect(lambda _: self._force_layout_rebuild())
-            self.sensor_configs[i].chk_plot_hum.toggled.connect(lambda _: self._force_layout_rebuild())
-            self.sensor_configs[i].cmb_gas.currentTextChanged.connect(self._on_axis_gas_name_changed)
+            cfg.chk_plot_gas.toggled.connect(lambda _: (self._force_layout_rebuild(), self.save_settings()))
+            cfg.chk_plot_temp.toggled.connect(lambda _: (self._force_layout_rebuild(), self.save_settings()))
+            cfg.chk_plot_hum.toggled.connect(lambda _: (self._force_layout_rebuild(), self.save_settings()))
+            cfg.cmb_gas.currentTextChanged.connect(self._on_axis_gas_name_changed)
 
         for p in (1, 2):
             if p in self.pressure_configs:
-                self.pressure_configs[p].chk_plot_press.toggled.connect(lambda _: self._force_layout_rebuild())
+                pcfg = self.pressure_configs[p]
+                pcfg.cmb_port.currentTextChanged.connect(lambda text, idx=p: self._on_pressure_port_changed(idx, text))
+                pcfg.cmb_adam_model.currentTextChanged.connect(lambda _: self.save_settings())
+                pcfg.cmb_adam_ch.currentTextChanged.connect(lambda _: self.save_settings())
+                pcfg.txt_v_min.editingFinished.connect(self.save_settings)
+                pcfg.txt_p_min.editingFinished.connect(self.save_settings)
+                pcfg.txt_v_max.editingFinished.connect(self.save_settings)
+                pcfg.txt_p_max.editingFinished.connect(self.save_settings)
+                pcfg.chk_alarm_enable.toggled.connect(lambda _: self.save_settings())
+                pcfg.txt_alarm_high.editingFinished.connect(self.save_settings)
+                pcfg.txt_alarm_low.editingFinished.connect(self.save_settings)
+                pcfg.chk_audio_alarm.toggled.connect(lambda _: self.save_settings())
+                pcfg.chk_plot_press.toggled.connect(lambda _: (self._force_layout_rebuild(), self.save_settings()))
 
         self.update_plot()
         
@@ -401,6 +437,14 @@ class MainWindow(QMainWindow):
             top_layout.addWidget(chk)
             top_layout.addWidget(lbl)
             top_layout.addSpacing(15)
+
+        # Optional SmartGas analyzer controls (shown only when enabled in Settings)
+        self.chk_activate_sg = QCheckBox("Activate SmartGas")
+        self.lbl_status_sg = QLabel("Not Active")
+        self.lbl_status_sg.setStyleSheet("color: gray; font-weight: bold;")
+        top_layout.addWidget(self.chk_activate_sg)
+        top_layout.addWidget(self.lbl_status_sg)
+        top_layout.addSpacing(15)
 
         top_layout.addStretch()
         
@@ -615,7 +659,10 @@ class MainWindow(QMainWindow):
             gb_layout.addWidget(lbl)
             gb.setLayout(gb_layout)
             sidebar_layout.addWidget(gb)
-            
+
+        self.sg_card = SmartGasLiveCard()
+        sidebar_layout.addWidget(self.sg_card)
+
         sidebar_layout.addStretch()
         body_layout.addLayout(sidebar_layout, stretch=1)
         
@@ -671,6 +718,9 @@ class MainWindow(QMainWindow):
             press_layout.addWidget(panel)
         press_group.setLayout(press_layout)
         layout.addWidget(press_group)
+
+        self.sg_panel = SmartGasPanel()
+        layout.addWidget(self.sg_panel)
         
         layout.addStretch()
         
@@ -766,10 +816,34 @@ class MainWindow(QMainWindow):
         fname, _ = QFileDialog.getSaveFileName(self, "Select CSV File", "", "CSV Files (*.csv);;All Files (*)")
         if fname:
             self.txt_filename.setText(fname)
+            self.save_settings()
+
+    @staticmethod
+    def _parse_float(text, default):
+        try:
+            return float(str(text).strip().replace(",", "."))
+        except (ValueError, TypeError):
+            return default
+
+    @staticmethod
+    def _load_axis_pair(pair, min_edit, max_edit):
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            try:
+                lo, hi = float(pair[0]), float(pair[1])
+                if np.isfinite(lo) and np.isfinite(hi) and lo < hi:
+                    min_edit.setText(str(lo))
+                    max_edit.setText(str(hi))
+                    return (lo, hi)
+            except (TypeError, ValueError):
+                pass
+        min_edit.clear()
+        max_edit.clear()
+        return None
 
     def load_settings(self):
         if not os.path.exists(self.settings_file):
             return
+        self._loading_settings = True
         try:
             with open(self.settings_file, 'r') as f:
                 data = json.load(f)
@@ -780,6 +854,38 @@ class MainWindow(QMainWindow):
                 self.cmb_log_freq.setCurrentText(data['log_frequency'])
             if 'plot_mode' in data:
                 self.cmb_plot_mode.setCurrentText(data['plot_mode'])
+            if 'auto_y_scale' in data:
+                auto_y = bool(data['auto_y_scale'])
+                self.chk_auto_y.blockSignals(True)
+                self.chk_auto_y.setChecked(auto_y)
+                self.chk_auto_y.blockSignals(False)
+                self.auto_y_scale = auto_y
+
+            ax_lim = data.get('axis_limits')
+            if isinstance(ax_lim, dict):
+                tw = ax_lim.get('time_window_s')
+                if tw is not None:
+                    try:
+                        tw_val = float(tw)
+                        if np.isfinite(tw_val) and tw_val > 0:
+                            self.txt_time_window.setText(str(tw_val))
+                            self.manual_axis_limits['time_window_s'] = tw_val
+                    except (TypeError, ValueError):
+                        pass
+                gas_map = ax_lim.get('gas_by_sensor') or {}
+                for sid in range(1, 4):
+                    self.manual_axis_limits['gas_by_sensor'][sid] = self._load_axis_pair(
+                        gas_map.get(str(sid)), self.txt_gas_y_min[sid], self.txt_gas_y_max[sid]
+                    )
+                self.manual_axis_limits['temp'] = self._load_axis_pair(
+                    ax_lim.get('temp'), self.txt_temp_y_min, self.txt_temp_y_max
+                )
+                self.manual_axis_limits['hum'] = self._load_axis_pair(
+                    ax_lim.get('hum'), self.txt_hum_y_min, self.txt_hum_y_max
+                )
+                self.manual_axis_limits['press'] = self._load_axis_pair(
+                    ax_lim.get('press'), self.txt_press_y_min, self.txt_press_y_max
+                )
                 
             for i in range(1, 4):
                 s_key = str(i)
@@ -821,7 +927,11 @@ class MainWindow(QMainWindow):
                         p_cfg = p_data[p_key]
                         panel = self.pressure_configs[p]
                         if 'port' in p_cfg:
-                            panel.cmb_port.setCurrentText(str(p_cfg['port']))
+                            self.saved_pressure_ports[p] = str(p_cfg['port'] or '')
+                            if self.saved_pressure_ports[p]:
+                                if panel.cmb_port.findText(self.saved_pressure_ports[p]) < 0:
+                                    panel.cmb_port.addItem(self.saved_pressure_ports[p])
+                                panel.cmb_port.setCurrentText(self.saved_pressure_ports[p])
                         if 'adam_model' in p_cfg:
                             panel.cmb_adam_model.setCurrentText(str(p_cfg['adam_model']))
                         if 'adam_channel' in p_cfg:
@@ -844,14 +954,32 @@ class MainWindow(QMainWindow):
                             panel.chk_audio_alarm.setChecked(bool(p_cfg['audio_enabled']))
                         if 'plot_press' in p_cfg:
                             panel.chk_plot_press.setChecked(bool(p_cfg['plot_press']))
+
+            if 'smartgas' in data:
+                self.sg_panel.apply_settings(data['smartgas'])
         except Exception as e:
             print(f"Failed to load settings: {e}")
+        finally:
+            self._loading_settings = False
 
     def save_settings(self):
+        if getattr(self, '_loading_settings', False):
+            return      # never write a half-loaded UI state back to disk
         data = {
             'csv_filename': self.txt_filename.text(),
             'log_frequency': self.cmb_log_freq.currentText(),
             'plot_mode': self.cmb_plot_mode.currentText(),
+            'auto_y_scale': self.auto_y_scale,
+            'axis_limits': {
+                'time_window_s': self.manual_axis_limits.get('time_window_s'),
+                'gas_by_sensor': {
+                    str(sid): list(pair) if pair is not None else None
+                    for sid, pair in (self.manual_axis_limits.get('gas_by_sensor') or {}).items()
+                },
+                'temp': list(self.manual_axis_limits['temp']) if self.manual_axis_limits.get('temp') is not None else None,
+                'hum': list(self.manual_axis_limits['hum']) if self.manual_axis_limits.get('hum') is not None else None,
+                'press': list(self.manual_axis_limits['press']) if self.manual_axis_limits.get('press') is not None else None,
+            },
         }
         for i in range(1, 4):
             panel = self.sensor_configs[i]
@@ -866,47 +994,35 @@ class MainWindow(QMainWindow):
             if panel.cmb_brand.currentText() == "Membrapor":
                 entry['adam_model'] = panel.cmb_adam_model.currentText()
                 entry['adam_channel'] = int(panel.cmb_adam_ch.currentText())
-                try:
-                    entry['base_val'] = float(panel.txt_base_val.text())
-                    entry['max_val'] = float(panel.txt_max_val.text())
-                    entry['max_gas'] = float(panel.txt_max_gas.text())
-                except ValueError:
-                    entry['base_val'] = 0.0
-                    entry['max_val'] = 30.0
-                    entry['max_gas'] = 100.0
+                entry['base_val'] = self._parse_float(panel.txt_base_val.text(), 0.0)
+                entry['max_val'] = self._parse_float(panel.txt_max_val.text(), 30.0)
+                entry['max_gas'] = self._parse_float(panel.txt_max_gas.text(), 100.0)
             data[str(i)] = entry
 
         data['pressure'] = {}
         for p in (1, 2):
             if p in self.pressure_configs:
                 panel = self.pressure_configs[p]
-                try: v_min = float(panel.txt_v_min.text())
-                except ValueError: v_min = 0.0
-                try: p_min = float(panel.txt_p_min.text())
-                except ValueError: p_min = 0.0
-                try: v_max = float(panel.txt_v_max.text())
-                except ValueError: v_max = 10.0
-                try: p_max = float(panel.txt_p_max.text())
-                except ValueError: p_max = 2000.0
-                try: a_high = float(panel.txt_alarm_high.text())
-                except ValueError: a_high = 1800.0
-                try: a_low = float(panel.txt_alarm_low.text())
-                except ValueError: a_low = 50.0
+                port_text = panel.cmb_port.currentText()
+                if port_text == "None":
+                    port_text = ""
 
                 data['pressure'][str(p)] = {
-                    'port': panel.cmb_port.currentText(),
+                    'port': port_text,
                     'adam_model': panel.cmb_adam_model.currentText(),
                     'adam_channel': int(panel.cmb_adam_ch.currentText()),
-                    'v_min': v_min,
-                    'p_min': p_min,
-                    'v_max': v_max,
-                    'p_max': p_max,
+                    'v_min': self._parse_float(panel.txt_v_min.text(), 0.0),
+                    'p_min': self._parse_float(panel.txt_p_min.text(), 0.0),
+                    'v_max': self._parse_float(panel.txt_v_max.text(), 10.0),
+                    'p_max': self._parse_float(panel.txt_p_max.text(), 2000.0),
                     'alarm_enabled': panel.chk_alarm_enable.isChecked(),
-                    'alarm_high': a_high,
-                    'alarm_low': a_low,
+                    'alarm_high': self._parse_float(panel.txt_alarm_high.text(), 1800.0),
+                    'alarm_low': self._parse_float(panel.txt_alarm_low.text(), 50.0),
                     'audio_enabled': panel.chk_audio_alarm.isChecked(),
                     'plot_press': panel.chk_plot_press.isChecked()
                 }
+
+        data['smartgas'] = self.sg_panel.settings_dict()
 
         try:
             with open(self.settings_file, 'w') as f:
@@ -945,6 +1061,7 @@ class MainWindow(QMainWindow):
             no_sensor_active = not (
                 any(self.chk_activate[sensor_id].isChecked() for sensor_id in range(1, 4))
                 or any(self.chk_activate_press[p].isChecked() for p in (1, 2) if p in self.chk_activate_press)
+                or self.sg.active
             )
             if no_sensor_active:
                 QMessageBox.information(
@@ -963,6 +1080,7 @@ class MainWindow(QMainWindow):
 
             # Open/create the file before clearing the plot history. Any file/path
             # problem is caught below and shown as a message instead of closing Qt.
+            self.logger.set_sg_enabled(self.sg.enabled)   # SG_ columns only if the analyzer is enabled
             self.logger.set_filename(fname)
             self.logger.start_session()
 
@@ -973,6 +1091,7 @@ class MainWindow(QMainWindow):
                 self.historical_data[sensor_id]['hum'].clear()
             for p in (1, 2):
                 self.historical_pressure[p].clear()
+            self.sg.clear_history()
 
             self.save_start_time = self.logger.start_time
             self.plot_start_time = datetime.now()
@@ -1039,18 +1158,61 @@ class MainWindow(QMainWindow):
             if p in self.pressure_configs:
                 p_cfg = self.pressure_configs[p]
                 p_curr_port = p_cfg.cmb_port.currentText()
+                saved_port = self.saved_pressure_ports.get(p, "")
+                preferred = p_curr_port if p_curr_port and p_curr_port != "None" else saved_port
                 p_cfg.cmb_port.blockSignals(True)
                 p_cfg.cmb_port.clear()
                 p_cfg.cmb_port.addItem("None")
                 for port_device in self.available_ports.keys():
                     p_cfg.cmb_port.addItem(port_device)
-                if p_curr_port in self.available_ports:
-                    p_cfg.cmb_port.setCurrentText(p_curr_port)
+                if preferred in self.available_ports:
+                    p_cfg.cmb_port.setCurrentText(preferred)
+                elif preferred and preferred != "None":
+                    p_cfg.cmb_port.addItem(preferred)
+                    p_cfg.cmb_port.setCurrentText(preferred)
                 elif "COM9" in self.available_ports:
                     p_cfg.cmb_port.setCurrentText("COM9")
-                elif self.available_ports:
-                    p_cfg.cmb_port.setCurrentIndex(1)
+                else:
+                    p_cfg.cmb_port.setCurrentText("None")
                 p_cfg.cmb_port.blockSignals(False)
+
+        self.sg_panel.set_ports(list(self.available_ports.keys()))
+        self._refresh_sg_exclusions()
+
+    def _on_pressure_port_changed(self, pressure_id, port_text):
+        self.saved_pressure_ports[pressure_id] = "" if port_text == "None" else port_text
+        self.save_settings()
+        self._refresh_sg_exclusions()
+
+    def _refresh_sg_exclusions(self):
+        """Ports that belong to other active instruments. Runs in the GUI thread; the SmartGas
+        worker thread only reads the cached frozenset (it must never touch widgets)."""
+        excluded = set()
+        try:
+            excluded.update(adam_manager.threads.keys())
+            for t in self.sensor_threads.values():
+                sensor = getattr(t, 'sensor', None) if t else None
+                if sensor is not None and getattr(sensor, 'port', None):
+                    excluded.add(sensor.port)
+            for i, cfg in self.sensor_configs.items():
+                if cfg.cmb_brand.currentText() == "Membrapor":
+                    if self.chk_activate[i].isChecked():
+                        excluded.add(cfg.cmb_port.currentText())
+                elif cfg.cmb_brand.currentText() == "ECSense":
+                    sn = self.expected_serials.get(i)
+                    if sn:
+                        for device, info in self.available_ports.items():
+                            if info.serial_number == sn:
+                                excluded.add(device)
+            for p, panel in self.pressure_configs.items():
+                if self.chk_activate_press[p].isChecked():
+                    excluded.add(panel.cmb_port.currentText())
+        except Exception as exc:
+            print(f"SmartGas exclusion refresh failed: {exc}")
+        self._sg_excluded_cache = frozenset(p for p in excluded if p and p != "None")
+
+    def _sg_excluded_ports(self):
+        return self._sg_excluded_cache
 
     def on_port_changed(self, sensor_id):
         port_name = self.sensor_configs[sensor_id].cmb_port.currentText()
@@ -1094,6 +1256,7 @@ class MainWindow(QMainWindow):
             self.expected_serials[sensor_id] = None
             
         self.save_settings()
+        self._refresh_sg_exclusions()
 
     def toggle_sensor(self, sensor_id, checked):
         panel = self.sensor_configs[sensor_id]
@@ -1175,6 +1338,7 @@ class MainWindow(QMainWindow):
             self.latest_data[sensor_id] = None
             self.lbl_status[sensor_id].setText("Not Active")
             self.lbl_status[sensor_id].setStyleSheet("color: gray; font-weight: bold;")
+        self._refresh_sg_exclusions()
         self._force_layout_rebuild()
 
     def on_sensor_info(self, sensor_id, info):
@@ -1245,6 +1409,7 @@ class MainWindow(QMainWindow):
             self.latest_pressure[pressure_id] = None
             self.alarm_states[pressure_id] = {'high': False, 'low': False}
             self.on_pressure_status_changed(pressure_id, "Not Active")
+        self._refresh_sg_exclusions()
         self._force_layout_rebuild()
 
     def on_pressure_status_changed(self, pressure_id, status):
@@ -1270,7 +1435,8 @@ class MainWindow(QMainWindow):
             s3 = self.latest_data[3]
             p1 = self.latest_pressure.get(1)
             p2 = self.latest_pressure.get(2)
-            self.logger.log(s1, s2, s3, p1_data=p1, p2_data=p2)
+            sg = self.sg.log_snapshot() if self.sg.enabled else None
+            self.logger.log(s1, s2, s3, p1_data=p1, p2_data=p2, sg_data=sg)
         except Exception as exc:
             # PyQt can terminate on an uncaught exception inside a timer slot.
             # Stop recording safely and keep the main window running.
@@ -1320,6 +1486,10 @@ class MainWindow(QMainWindow):
                 self.historical_data[i]['gas'].append(data.get('gas_ppb', np.nan))
                 self.historical_data[i]['temp'].append(data.get('temperature_c', np.nan))
                 self.historical_data[i]['hum'].append(data.get('humidity_rh', np.nan))
+
+        # SmartGas analyzer: extend its histories in step with self.times, refresh its card
+        self._refresh_sg_exclusions()
+        self.sg.tick(self._flash_toggle)
                 
         # Update Membrapor calibration displays
         for i in range(1, 4):
@@ -1395,8 +1565,17 @@ class MainWindow(QMainWindow):
                 if panel.chk_audio_alarm.isChecked():
                     any_audio = True
 
+        # SmartGas analyzer: warm-up / error / link-lost
+        self._sg_alarm = self.sg.alarm() if self.sg.enabled else None
+        if self._sg_alarm:
+            _level, sg_text, sg_audio = self._sg_alarm
+            active_alarms.append(sg_text)
+            if sg_audio:
+                any_audio = True
+
         if active_alarms:
             self.alarm_banner.setText(" | ".join(active_alarms))
+            self._apply_banner_style()
             self.alarm_banner.show()
             if any_audio and winsound is not None:
                 if time.time() - self._last_beep_time > 2.0:
@@ -1410,12 +1589,15 @@ class MainWindow(QMainWindow):
 
         self.update_plot()
 
-    def _on_alarm_flash_tick(self):
-        self._flash_toggle = not self._flash_toggle
-        has_any_alarm = any(
+    def _apply_banner_style(self):
+        """Banner colours: pressure alarms and SmartGas error/link-lost flash red, SmartGas
+        warm-up flashes amber."""
+        has_pressure_alarm = any(
             st['high'] or st['low'] for st in self.alarm_states.values()
         )
-        if has_any_alarm:
+        sg_alarm = getattr(self, '_sg_alarm', None)
+        sg_level = sg_alarm[0] if sg_alarm else None
+        if has_pressure_alarm or sg_level == 'error':
             if self._flash_toggle:
                 self.alarm_banner.setStyleSheet(
                     "font-size: 13px; font-weight: bold; border: 2px solid #b30000; "
@@ -1426,6 +1608,22 @@ class MainWindow(QMainWindow):
                     "font-size: 13px; font-weight: bold; border: 2px solid #800000; "
                     "border-radius: 4px; padding: 6px; background-color: #cc0000; color: #ffff00;"
                 )
+        elif sg_level == 'warn':
+            if self._flash_toggle:
+                self.alarm_banner.setStyleSheet(
+                    "font-size: 13px; font-weight: bold; border: 2px solid #b36b00; "
+                    "border-radius: 4px; padding: 6px; background-color: #ffb000; color: #000000;"
+                )
+            else:
+                self.alarm_banner.setStyleSheet(
+                    "font-size: 13px; font-weight: bold; border: 2px solid #8a5400; "
+                    "border-radius: 4px; padding: 6px; background-color: #ffd36b; color: #000000;"
+                )
+
+    def _on_alarm_flash_tick(self):
+        self._flash_toggle = not self._flash_toggle
+        self._apply_banner_style()
+        self.sg.refresh_badge(self._flash_toggle)
 
         # Also flash sidebar card for alarming sensors
         for p in (1, 2):
@@ -1440,10 +1638,30 @@ class MainWindow(QMainWindow):
                 else:
                     box.setStyleSheet("")
 
+    def _gas_series(self):
+        """Everything drawn on the gas axes: the three sensors plus (optionally) SmartGas channels.
+        Each entry: key (int for sensors, 'SGn' for SmartGas), species, label, color, style."""
+        series = []
+        for i in range(1, 4):
+            cfg = self.sensor_configs[i]
+            if cfg.chk_plot_gas.isChecked():
+                gas = cfg.cmb_gas.currentText()
+                series.append({'key': i, 'species': gas, 'label': f'S{i} ({gas})',
+                               'color': self.colors[i], 'style': '-'})
+        for s in self.sg.plot_series():
+            series.append({'key': s.key, 'species': s.species, 'label': s.label,
+                           'color': s.color, 'style': '--'})
+        return series
+
+    def _gas_history(self, key):
+        if isinstance(key, int):
+            return self.historical_data[key]['gas']
+        return self.sg.history(key)
+
     def _compute_layout_key(self):
         """Return a hashable key representing the current plot structure."""
         mode = self.cmb_plot_mode.currentText()
-        gas_checked = tuple(self.sensor_configs[i].chk_plot_gas.isChecked() for i in range(1, 4))
+        gas_checked = tuple((s['key'], s['species']) for s in self._gas_series())
         temp_checked = tuple(self.sensor_configs[i].chk_plot_temp.isChecked() for i in range(1, 4))
         hum_checked = tuple(self.sensor_configs[i].chk_plot_hum.isChecked() for i in range(1, 4))
         press_checked = tuple(self.pressure_configs[p].chk_plot_press.isChecked() for p in (1, 2) if p in self.pressure_configs)
@@ -1483,6 +1701,7 @@ class MainWindow(QMainWindow):
     def _on_axis_gas_name_changed(self, _text):
         self._update_axis_gas_labels()
         self._force_layout_rebuild()
+        self.save_settings()
 
     def _parse_axis_range(self, minimum_edit, maximum_edit, label):
         minimum_text = minimum_edit.text().strip()
@@ -1585,6 +1804,7 @@ class MainWindow(QMainWindow):
 
         if not switched_layout:
             self._update_data_only()
+        self.save_settings()
 
     def clear_axis_limits(self, redraw=True):
         self.manual_axis_limits = {
@@ -1618,6 +1838,7 @@ class MainWindow(QMainWindow):
 
         if redraw:
             self._update_data_only()
+        self.save_settings()
 
     def _set_following_x_limit(self, axis, times_list):
         window_s = self.manual_axis_limits.get('time_window_s')
@@ -1644,7 +1865,7 @@ class MainWindow(QMainWindow):
             for ax, sensors in self.canvas.ax_gas_list:
                 max_val = 0.01
                 for i in sensors:
-                    valid_data = [v for v in self.historical_data[i]['gas'] if not np.isnan(v)]
+                    valid_data = [v for v in self._gas_history(i) if not np.isnan(v)]
                     if valid_data:
                         max_val = max(max_val, max(valid_data))
                 ax.set_ylim(0, max_val * 1.1)
@@ -1691,6 +1912,7 @@ class MainWindow(QMainWindow):
             self.historical_data[i]['hum'].clear()
         for p in (1, 2):
             self.historical_pressure[p].clear()
+        self.sg.clear_history()
         self.plot_start_time = datetime.now()
         self.clear_axis_limits(redraw=False)
         self._force_layout_rebuild()
@@ -1706,7 +1928,9 @@ class MainWindow(QMainWindow):
         self.cursor = None
 
         mode = self.cmb_plot_mode.currentText()
-        any_gas = any(cfg.chk_plot_gas.isChecked() for cfg in self.sensor_configs.values())
+        gas_series = self._gas_series()
+        self._gas_series_by_key = {s['key']: s for s in gas_series}
+        any_gas = bool(gas_series)
         any_temp = any(cfg.chk_plot_temp.isChecked() for cfg in self.sensor_configs.values())
         any_hum = any(cfg.chk_plot_hum.isChecked() for cfg in self.sensor_configs.values())
         any_press = any(cfg.chk_plot_press.isChecked() for cfg in self.pressure_configs.values())
@@ -1715,10 +1939,16 @@ class MainWindow(QMainWindow):
             self.canvas.draw()
             return
 
-        checked_gases = [i for i in range(1, 4) if self.sensor_configs[i].chk_plot_gas.isChecked()]
-        num_gas_rows = 1
-        if mode == "Separate Gas Plots" and any_gas:
-            num_gas_rows = max(1, len(checked_gases))
+        # Gas axes: Combined = one axis for everything. Separate = one axis per gas species, so the
+        # same gas from different sensors/analyzers is overlaid and a new species gets its own chart.
+        if mode == "Combined Gas Plot":
+            gas_groups = [[s['key'] for s in gas_series]] if gas_series else []
+        else:
+            by_species = {}
+            for s in gas_series:
+                by_species.setdefault(s['species'], []).append(s['key'])
+            gas_groups = list(by_species.values())
+        num_gas_rows = max(1, len(gas_groups)) if any_gas else 0
 
         bottom_items = []
         if any_temp: bottom_items.append('temp')
@@ -1726,7 +1956,7 @@ class MainWindow(QMainWindow):
         if any_press: bottom_items.append('press')
 
         bottom_row = 1 if bottom_items else 0
-        total_rows = (num_gas_rows if any_gas else 0) + bottom_row
+        total_rows = num_gas_rows + bottom_row
         num_cols = max(1, len(bottom_items))
 
         gs = gridspec.GridSpec(total_rows, num_cols, figure=self.canvas.fig)
@@ -1735,20 +1965,14 @@ class MainWindow(QMainWindow):
 
         # Allocate Gas Axes
         if any_gas:
-            if mode == "Combined Gas Plot":
-                ax = self.canvas.fig.add_subplot(gs[current_row, :])
-                self.canvas.ax_gas_list.append((ax, checked_gases))
-                shared_x = ax
+            for group in gas_groups:
+                if shared_x is None:
+                    ax = self.canvas.fig.add_subplot(gs[current_row, :])
+                    shared_x = ax
+                else:
+                    ax = self.canvas.fig.add_subplot(gs[current_row, :], sharex=shared_x)
+                self.canvas.ax_gas_list.append((ax, group))
                 current_row += 1
-            else:
-                for idx in checked_gases:
-                    if shared_x is None:
-                        ax = self.canvas.fig.add_subplot(gs[current_row, :])
-                        shared_x = ax
-                    else:
-                        ax = self.canvas.fig.add_subplot(gs[current_row, :], sharex=shared_x)
-                    self.canvas.ax_gas_list.append((ax, [idx]))
-                    current_row += 1
 
         # Allocate Bottom Row Subplots (Temp, Hum, Pressure side-by-side)
         if bottom_items:
@@ -1794,13 +2018,14 @@ class MainWindow(QMainWindow):
             secax.set_xlabel('Elapsed Time')
 
         # Create empty Line2D objects for each data series
-        for ax_idx, (ax, sensors) in enumerate(self.canvas.ax_gas_list):
-            ax.set_ylabel('Gas (ppm)')
+        for ax_idx, (ax, series_keys) in enumerate(self.canvas.ax_gas_list):
+            species_here = {self._gas_series_by_key[k]['species'] for k in series_keys}
+            ax.set_ylabel(f"{next(iter(species_here))} (ppm)" if len(species_here) == 1 else 'Gas (ppm)')
             ax.grid(True, linestyle='--', alpha=0.7)
-            for i in sensors:
-                cfg = self.sensor_configs[i]
-                line, = ax.plot([], [], label=f'S{i} ({cfg.cmb_gas.currentText()})', color=self.colors[i])
-                self._lines[('gas', i)] = line
+            for key in series_keys:
+                meta = self._gas_series_by_key[key]
+                line, = ax.plot([], [], label=meta['label'], color=meta['color'], linestyle=meta['style'])
+                self._lines[('gas', key)] = line
             ax.legend(loc='upper left', fontsize='small')
 
         if self.canvas.ax_temp:
@@ -1875,7 +2100,7 @@ class MainWindow(QMainWindow):
         for axis, sensors in self.canvas.ax_gas_list:
             maximum_value = 0.01
             for sensor_id in sensors:
-                data_list = list(self.historical_data[sensor_id]['gas'])
+                data_list = list(self._gas_history(sensor_id))
                 key = ('gas', sensor_id)
                 if key in self._lines:
                     self._lines[key].set_data(times_list, data_list)
@@ -1961,22 +2186,56 @@ class MainWindow(QMainWindow):
             self._current_layout_key = layout_key
         self._update_data_only()
 
-    def closeEvent(self, event):
-        self.save_settings()
+    def cleanup_on_exit(self):
+        """Idempotent shutdown of all threads and serial ports (called on exit or crash)."""
+        if getattr(self, '_cleaned_up', False):
+            return
+        self._cleaned_up = True
+        try:
+            self.save_settings()
+        except Exception:
+            pass
+        try:
+            self.sg.shutdown()
+        except Exception:
+            pass
         for i in range(1, 4):
-            if self.sensor_threads[i]:
-                self.sensor_threads[i].stop()
-            if self.adam_callbacks.get(i):
-                port, cb = self.adam_callbacks[i]
-                adam_manager.unsubscribe(port, cb)
+            try:
+                if self.sensor_threads.get(i):
+                    self.sensor_threads[i].stop()
+            except Exception:
+                pass
+            try:
+                if self.adam_callbacks.get(i):
+                    port, cb = self.adam_callbacks[i]
+                    adam_manager.unsubscribe(port, cb)
+                    self.adam_callbacks[i] = None
+            except Exception:
+                pass
         for p in (1, 2):
-            if self.pressure_adam_callbacks.get(p):
-                port, cb = self.pressure_adam_callbacks[p]
-                adam_manager.unsubscribe(port, cb)
+            try:
+                if self.pressure_adam_callbacks.get(p):
+                    port, cb = self.pressure_adam_callbacks[p]
+                    adam_manager.unsubscribe(port, cb)
+                    self.pressure_adam_callbacks[p] = None
+            except Exception:
+                pass
+
+    def closeEvent(self, event):
+        self.cleanup_on_exit()
         event.accept()
 
 if __name__ == "__main__":
+    import atexit, traceback
     app = QApplication(sys.argv)
     window = MainWindow()
+    app.aboutToQuit.connect(window.cleanup_on_exit)
+    atexit.register(window.cleanup_on_exit)
+
+    def _excepthook(exc_type, exc_value, exc_tb):
+        traceback.print_exception(exc_type, exc_value, exc_tb)
+        window.cleanup_on_exit()
+
+    sys.excepthook = _excepthook
     window.show()
     sys.exit(app.exec())

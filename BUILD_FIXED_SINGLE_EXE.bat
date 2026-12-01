@@ -52,7 +52,7 @@ echo.
 :: [1/4] Syntax check
 :: ----------------------------------------------------------------
 echo [1/4] Checking source files for syntax errors...
-"%PY_CMD%" -m py_compile main.py gui_app.py sensor_thread.py sensor_driver.py packet_parser.py adam_driver.py adam_driver_modbus.py data_logger.py runtime_user_data_fixed.py
+"%PY_CMD%" -m py_compile main.py gui_app.py sensor_thread.py sensor_driver.py packet_parser.py adam_driver.py adam_driver_modbus.py data_logger.py smartgas_protocol.py smartgas_thread.py smartgas_ui.py smartgas_integration.py runtime_user_data_fixed.py
 if errorlevel 1 (
     echo.
     echo ERROR: Syntax error found. Fix before building.

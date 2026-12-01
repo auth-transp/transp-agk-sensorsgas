@@ -2,6 +2,18 @@
     "csv_filename": "C:\\ecSense\\270526.csv",
     "log_frequency": "1 s",
     "plot_mode": "Separate Gas Plots",
+    "auto_y_scale": true,
+    "axis_limits": {
+        "time_window_s": null,
+        "gas_by_sensor": {
+            "1": null,
+            "2": null,
+            "3": null
+        },
+        "temp": null,
+        "hum": null,
+        "press": null
+    },
     "1": {
         "serial_number": "A5069RR4A",
         "brand": "ECSense",
@@ -60,5 +72,14 @@
             "audio_enabled": true,
             "plot_press": true
         }
+    },
+    "smartgas": {
+        "enabled": false,
+        "port": "Auto",
+        "baudrate": 9600,
+        "no_data_timeout_s": 10,
+        "plot": true,
+        "audio_enabled": true,
+        "identity": {}
     }
 }
